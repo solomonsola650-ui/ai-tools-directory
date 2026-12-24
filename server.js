@@ -114,11 +114,51 @@ async function auth(req, res, route) {
   return json(res, 400, { error: 'This feature is not available yet.' });
 }
 
+// ===== ያልተመዘገበ ሰው የምዝገባ/መግቢያ ሳጥኑን ብቻ ያያል =====
+const GATE = `
+<style id="gate-css">
+  body > *:not(#auth-modal) { display: none !important; }
+  #auth-modal { display: flex !important; }
+</style>
+<script>
+(function () {
+  var link = document.getElementById('auth-menu-link');
+  if (link) link.click();
+  var timer = setInterval(function () {
+    if (link && link.textContent.indexOf('Account:') === 0) {
+      document.getElementById('gate-css').remove();
+      clearInterval(timer);
+    }
+  }, 300);
+})();
+</script>
+`;
+
+async function isSignedIn(req) {
+  const token = getToken(req);
+  if (!token) return false;
+  const { rows } = await pool.query(
+    `SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+       AND u.status = 'active' AND u.deleted_at IS NULL`, [sha256(token)]);
+  return rows.length > 0;
+}
+
+async function sendPage(req, res) {
+  let page = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  if (!(await isSignedIn(req))) {
+    const end = page.lastIndexOf('</body>');
+    page = page.slice(0, end) + GATE + page.slice(end);
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  send(res, 200, 'text/html; charset=utf-8', page);
+}
+
 http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
   try {
     if (req.method === 'GET' && (url === '/' || url === '/index.html')) {
-      return send(res, 200, 'text/html; charset=utf-8', fs.readFileSync(path.join(__dirname, 'index.html')));
+      return await sendPage(req, res);
     }
     if (req.method === 'GET' && url === '/api/tools') {
       const { rows } = await pool.query(TOOLS_SQL);
