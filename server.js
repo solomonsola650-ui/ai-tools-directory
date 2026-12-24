@@ -165,6 +165,48 @@ async function newsletter(req, res) {
   return json(res, 200, { ok: true });
 }
 
+// ===== ደረጃ 4: አዲስ tool ማስገባት (status = pending, ባለቤቱ እስኪያጸድቅ አይታይም) =====
+async function submitTool(req, res) {
+  if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(res, 400, { error: 'Bad request' });
+  const token = getToken(req);
+  const me = token ? await pool.query(
+    `SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+       AND u.status = 'active' AND u.deleted_at IS NULL`, [sha256(token)]) : { rows: [] };
+  if (!me.rows[0]) return json(res, 401, { error: 'Please sign in first.' });
+  const userId = me.rows[0].id;
+
+  const body = await readBody(req);
+  const name = String(body.name || '').trim();
+  const description = String(body.description || '').trim();
+  const pricing = String(body.pricing || 'Freemium').trim().slice(0, 20) || 'Freemium';
+  let url = null;
+  try { url = new URL(String(body.website || '')); } catch (e) { url = null; }
+  if (name.length < 2 || name.length > 80) return json(res, 400, { error: 'Name must be 2-80 characters.' });
+  if (description.length < 10 || description.length > 300) return json(res, 400, { error: 'Description must be 10-300 characters.' });
+  if (!url || !/^https?:$/.test(url.protocol) || url.href.length > 300) return json(res, 400, { error: 'Enter a valid web address.' });
+
+  const recent = await pool.query(
+    "SELECT count(*)::int AS n FROM tools WHERE submitted_by = $1 AND created_at > now() - interval '1 hour'", [userId]);
+  if (recent.rows[0] && recent.rows[0].n >= 5) return json(res, 429, { error: 'Too many submissions. Try again later.' });
+
+  const category = await pool.query('SELECT id FROM categories WHERE name = $1 AND is_active', [String(body.category || '')]);
+  if (!category.rows[0]) return json(res, 400, { error: 'Choose a valid category.' });
+
+  const id = crypto.randomBytes(6).toString('hex');
+  const slug = (name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'tool') + '-' + id;
+  try {
+    await pool.query(
+      `INSERT INTO tools (public_id, slug, name, category_id, description, website_url, pricing, status, submitted_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)`,
+      ['t-' + id, slug, name, category.rows[0].id, description, url.href, pricing, userId]);
+  } catch (err) {
+    if (err.code === '23505') return json(res, 409, { error: 'A tool with this website was already submitted.' });
+    throw err;
+  }
+  return json(res, 201, { ok: true });
+}
+
 http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
   try {
@@ -183,6 +225,7 @@ http.createServer(async (req, res) => {
       });
     }
     if (req.method === 'POST' && url === '/api/newsletter') return await newsletter(req, res);
+    if (req.method === 'POST' && url === '/api/submit') return await submitTool(req, res);
     if (url.startsWith('/api/auth/')) return await auth(req, res, url.slice(9));
     if (req.method === 'GET' && url === '/api/health') {
       return json(res, 200, { chat: false, image: false, newsletter: true });
