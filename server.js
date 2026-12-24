@@ -154,6 +154,17 @@ async function sendPage(req, res) {
   send(res, 200, 'text/html; charset=utf-8', page);
 }
 
+// ===== ደረጃ 3: newsletter =====
+async function newsletter(req, res) {
+  if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(res, 400, { error: 'Bad request' });
+  const email = String((await readBody(req)).email || '').trim().toLowerCase();
+  if (email.length > 120 || !/^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/.test(email)) return json(res, 400, { error: 'Enter a valid email.' });
+  await pool.query(
+    `INSERT INTO newsletter_subscribers (email) VALUES ($1)
+     ON CONFLICT (email) DO UPDATE SET status = 'subscribed', unsubscribed_at = NULL, updated_at = now()`, [email]);
+  return json(res, 200, { ok: true });
+}
+
 http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
   try {
@@ -171,9 +182,10 @@ http.createServer(async (req, res) => {
         }))
       });
     }
+    if (req.method === 'POST' && url === '/api/newsletter') return await newsletter(req, res);
     if (url.startsWith('/api/auth/')) return await auth(req, res, url.slice(9));
     if (req.method === 'GET' && url === '/api/health') {
-      return json(res, 200, { chat: false, image: false, newsletter: false });
+      return json(res, 200, { chat: false, image: false, newsletter: true });
     }
     // ገና ያልተጻፉ አድራሻዎች: ገጹ በራሱ አማራጭ እንዲቀጥል ተራ 404 ይመለሳል
     send(res, 404, 'text/plain', 'Not found');
