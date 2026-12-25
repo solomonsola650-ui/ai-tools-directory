@@ -26,10 +26,10 @@ const json = (res, code, data) => send(res, code, 'application/json; charset=utf
 const DAYS_30 = 30 * 24 * 60 * 60;
 const sha256 = (v) => crypto.createHash('sha256').update(v).digest('hex');
 
-function readBody(req) {
+function readBody(req, limit = 10000) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', (chunk) => { data += chunk; if (data.length > 10000) req.destroy(); });
+    req.on('data', (chunk) => { data += chunk; if (data.length > limit) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(data) || {}); } catch (e) { resolve({}); } });
   });
 }
@@ -81,7 +81,7 @@ async function auth(req, res, route) {
     return json(res, 201, { user: { name, email } });
   }
 
-  if (route === '/login') {
+  if (route === '/login' || route === '/admin-login') {
     const { rows } = await pool.query(
       `SELECT id, name, email, password_hash, locked_until > now() AS locked FROM users
        WHERE email = $1 AND status = 'active' AND deleted_at IS NULL`, [email]);
@@ -100,6 +100,7 @@ async function auth(req, res, route) {
          WHERE id = $1`, [u.id]);
       return json(res, 401, { error: 'Wrong email or password.' });
     }
+    if (route === '/admin-login' && !(await isAdmin(u.id))) return json(res, 403, { error: 'This account is not an administrator.' });
     await pool.query('UPDATE users SET failed_login_count = 0, locked_until = NULL, last_login_at = now() WHERE id = $1', [u.id]);
     await startSession(res, u.id);
     return json(res, 200, { user: { name: u.name, email: u.email } });
@@ -207,6 +208,118 @@ async function submitTool(req, res) {
   return json(res, 201, { ok: true });
 }
 
+// ===== ደረጃ 5: Admin (tools ማጽደቅ፣ ማስተካከል፣ ማጥፋት) =====
+const isAdmin = async (userId) => (await pool.query(
+  `SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+   WHERE ur.user_id = $1 AND r.code IN ('super_admin', 'admin')`, [userId])).rows.length > 0;
+
+async function currentUserId(req) {
+  const token = getToken(req);
+  if (!token) return null;
+  const { rows } = await pool.query(
+    `SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+       AND u.status = 'active' AND u.deleted_at IS NULL`, [sha256(token)]);
+  return rows[0] ? rows[0].id : null;
+}
+
+const toolOut = (r) => ({
+  id: r.public_id, name: r.name, category: r.category, description: r.description,
+  website: r.website_url, pricing: r.pricing, rating: r.owner_rating && Number(r.owner_rating),
+  featured: r.is_featured, status: 'approved', iconClass: r.icon_class,
+  createdAt: r.created_at && r.created_at.getTime()
+});
+
+async function saveTools(res, list) {
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const cats = new Map((await db.query('SELECT id, name FROM categories')).rows.map((c) => [c.name, c.id]));
+    const old = new Map((await db.query(
+      `SELECT t.public_id, t.name, c.name AS category, t.description, t.website_url, t.pricing,
+              t.owner_rating, t.is_featured, t.icon_class
+       FROM tools t JOIN categories c ON c.id = t.category_id
+       WHERE t.status = 'approved' AND t.deleted_at IS NULL`)).rows.map((r) => [r.public_id, r]));
+    const keep = new Set(list.map((t) => String(t.id)));
+    const removed = [...old.keys()].filter((id) => !keep.has(id));
+    // ጥበቃ: በአንድ ጊዜ ከ10 በላይ አይጠፋም
+    if (removed.length > 10) throw Object.assign(new Error(), { user: 'Too many tools would be removed. Refresh and try again.' });
+
+    for (const t of list) {
+      const id = String(t.id || '').slice(0, 40);
+      const v = [String(t.name || '').trim().slice(0, 80), cats.get(t.category), String(t.description || '').trim().slice(0, 300),
+        String(t.website || '').trim() || null, String(t.pricing || 'Freemium').slice(0, 20),
+        Number(t.rating) > 0 && Number(t.rating) <= 5 ? Number(t.rating) : null, !!t.featured, t.iconClass || null];
+      const o = old.get(id);
+      if (o && o.name === v[0] && cats.get(o.category) === v[1] && o.description === v[2] && o.website_url === v[3] &&
+          o.pricing === v[4] && (o.owner_rating && Number(o.owner_rating)) === v[5] && o.is_featured === v[6] && o.icon_class === v[7]) continue;
+      if (!id || !v[0] || !v[1] || !v[2]) throw Object.assign(new Error(), { user: 'A tool is missing a name, category or description.' });
+      if (o) {
+        await db.query(`UPDATE tools SET name=$1, category_id=$2, description=$3, website_url=$4, pricing=$5,
+          owner_rating=$6, is_featured=$7, icon_class=$8, updated_at=now() WHERE public_id=$9 AND deleted_at IS NULL`, [...v, id]);
+      } else {
+        const slug = (v[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'tool') + '-' + crypto.randomBytes(4).toString('hex');
+        await db.query(`INSERT INTO tools (name, category_id, description, website_url, pricing, owner_rating,
+          is_featured, icon_class, public_id, slug, status, published_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'approved',now())`, [...v, id, slug]);
+      }
+    }
+    if (removed.length) await db.query(
+      'UPDATE tools SET deleted_at = now() WHERE public_id = ANY($1) AND deleted_at IS NULL', [removed]);
+    await db.query('COMMIT');
+    return json(res, 200, { ok: true });
+  } catch (err) {
+    await db.query('ROLLBACK');
+    if (err.user) return json(res, 400, { error: err.user });
+    if (err.code === '23505') return json(res, 409, { error: 'Another tool already uses this website or ID.' });
+    throw err;
+  } finally {
+    db.release();
+  }
+}
+
+async function admin(req, res, route) {
+  const isJson = /^application\/json/.test(req.headers['content-type'] || '');
+  if (req.method === 'POST' && route === '/login') return auth(req, res, '/admin-login');
+  const userId = await currentUserId(req);
+  if (!userId) return json(res, 401, { error: 'Please sign in.' });
+  if (!(await isAdmin(userId))) return json(res, 403, { error: 'Not an administrator.' });
+
+  if (req.method === 'GET' && route === '/me') return json(res, 200, { ok: true });
+  if (req.method === 'POST' && route === '/logout') return auth(Object.assign(req, { headers: { ...req.headers, 'content-type': 'application/json' } }), res, '/logout');
+  if (req.method === 'GET' && route === '/tools') {
+    const { rows } = await pool.query(TOOLS_SQL);
+    return json(res, 200, { tools: rows.map(toolOut) });
+  }
+  if (req.method === 'PUT' && route === '/tools' && isJson) {
+    const { tools } = await readBody(req, 500000);
+    if (!Array.isArray(tools) || !tools.length || tools.length > 1000) return json(res, 400, { error: 'Bad tool list.' });
+    return saveTools(res, tools);
+  }
+  if (req.method === 'GET' && route === '/submissions') {
+    const { rows } = await pool.query(
+      `SELECT public_id AS id, name, description, website_url AS website,
+              CASE status WHEN 'archived' THEN 'rejected' ELSE status END AS status
+       FROM tools WHERE submitted_by IS NOT NULL AND deleted_at IS NULL
+       ORDER BY (status = 'pending') DESC, created_at DESC LIMIT 100`);
+    return json(res, 200, { items: rows });
+  }
+  const m = route.match(/^\/submissions\/([\w-]{1,40})$/);
+  if (m && req.method === 'PATCH' && isJson) {
+    const status = { approved: 'approved', rejected: 'archived' }[(await readBody(req)).status];
+    if (!status) return json(res, 400, { error: 'Bad status.' });
+    await pool.query(
+      `UPDATE tools SET status = $1::varchar, published_at = CASE WHEN $1::varchar = 'approved' THEN now() ELSE published_at END,
+       updated_at = now() WHERE public_id = $2 AND submitted_by IS NOT NULL AND deleted_at IS NULL`, [status, m[1]]);
+    return json(res, 200, { ok: true });
+  }
+  if (m && req.method === 'DELETE') {
+    await pool.query('UPDATE tools SET deleted_at = now() WHERE public_id = $1 AND submitted_by IS NOT NULL', [m[1]]);
+    return json(res, 200, { ok: true });
+  }
+  send(res, 404, 'text/plain', 'Not found');
+}
+
 http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
   try {
@@ -226,6 +339,7 @@ http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url === '/api/newsletter') return await newsletter(req, res);
     if (req.method === 'POST' && url === '/api/submit') return await submitTool(req, res);
+    if (url.startsWith('/api/admin/')) return await admin(req, res, url.slice(10));
     if (url.startsWith('/api/auth/')) return await auth(req, res, url.slice(9));
     if (req.method === 'GET' && url === '/api/health') {
       return json(res, 200, { chat: false, image: false, newsletter: true });
