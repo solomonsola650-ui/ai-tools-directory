@@ -29,6 +29,7 @@ const sha256 = (v) => crypto.createHash('sha256').update(v).digest('hex');
 function readBody(req, limit = 10000) {
   return new Promise((resolve) => {
     let data = '';
+    req.setEncoding('utf8');
     req.on('data', (chunk) => { data += chunk; if (data.length > limit) req.destroy(); });
     req.on('end', () => { try { resolve(JSON.parse(data) || {}); } catch (e) { resolve({}); } });
   });
@@ -317,6 +318,23 @@ async function admin(req, res, route) {
     await pool.query('UPDATE tools SET deleted_at = now() WHERE public_id = $1 AND submitted_by IS NOT NULL', [m[1]]);
     return json(res, 200, { ok: true });
   }
+  // ደረጃ 6: Edit Pages
+  if (req.method === 'GET' && route === '/pages') {
+    const { rows } = await pool.query('SELECT page_key AS key, title, content FROM site_pages');
+    return json(res, 200, { pages: rows });
+  }
+  const p = route.match(/^\/pages\/(privacy|terms|contact)$/);
+  if (p && req.method === 'PUT' && isJson) {
+    const body = await readBody(req, 60000);
+    const title = String(body.title || '').trim();
+    const content = String(body.content || '').trim();
+    if (!title || title.length > 80 || !content || content.length > 8000) return json(res, 400, { error: 'Title and content are required.' });
+    await pool.query(
+      `INSERT INTO site_pages (page_key, title, content, updated_by) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (page_key) DO UPDATE SET title = $2, content = $3, updated_by = $4, updated_at = now()`,
+      [p[1], title, content, userId]);
+    return json(res, 200, { ok: true });
+  }
   send(res, 404, 'text/plain', 'Not found');
 }
 
@@ -339,6 +357,11 @@ http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url === '/api/newsletter') return await newsletter(req, res);
     if (req.method === 'POST' && url === '/api/submit') return await submitTool(req, res);
+    const pageKey = req.method === 'GET' && url.match(/^\/api\/pages\/(privacy|terms|contact)$/);
+    if (pageKey) {
+      const { rows } = await pool.query('SELECT title, content FROM site_pages WHERE page_key = $1', [pageKey[1]]);
+      return rows[0] ? json(res, 200, rows[0]) : send(res, 404, 'text/plain', 'Not found');
+    }
     if (url.startsWith('/api/admin/')) return await admin(req, res, url.slice(10));
     if (url.startsWith('/api/auth/')) return await auth(req, res, url.slice(9));
     if (req.method === 'GET' && url === '/api/health') {
