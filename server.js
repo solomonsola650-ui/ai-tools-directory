@@ -46,6 +46,33 @@ async function startSession(res, userId) {
   setCookie(res, token, DAYS_30);
 }
 
+// ===== ደረጃ 8: የይለፍ ቃል ማደስ እና email ማረጋገጫ (Brevo) =====
+const SITE_URL = process.env.RENDER_EXTERNAL_URL || 'https://ai-tools-directory-mvpl.onrender.com';
+const mailReady = () => !!(process.env.BREVO_API_KEY && process.env.MAIL_FROM);
+
+async function sendLink(userId, email, purpose, hash, minutes, subject, text) {
+  if (!mailReady()) return;
+  const token = crypto.randomBytes(32).toString('hex');
+  await pool.query(
+    `INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at)
+     VALUES ($1, $2, $3, now() + make_interval(mins => $4))`, [userId, purpose, sha256(token), minutes]);
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: { 'api-key': process.env.BREVO_API_KEY.trim(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sender: { name: 'AI Tools Directory', email: process.env.MAIL_FROM.trim() },
+      to: [{ email }], subject, textContent: `${text}\n\n${SITE_URL}/#${hash}=${token}` })
+  });
+  if (!res.ok) console.error('Brevo error', res.status, (await res.text()).slice(0, 200));
+}
+
+async function useToken(token, purpose) {
+  const { rows } = await pool.query(
+    `UPDATE auth_tokens SET used_at = now()
+     WHERE token_hash = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > now() RETURNING user_id`,
+    [sha256(String(token || '')), purpose]);
+  return rows[0] ? rows[0].user_id : null;
+}
+
 async function auth(req, res, route) {
   if (req.method === 'GET' && route === '/me') {
     const token = getToken(req);
@@ -53,7 +80,7 @@ async function auth(req, res, route) {
       `SELECT u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
          AND u.status = 'active' AND u.deleted_at IS NULL`, [sha256(token)]) : { rows: [] };
-    return json(res, 200, { user: rows[0] || null, google: false, email: false });
+    return json(res, 200, { user: rows[0] || null, google: false, email: mailReady() });
   }
   // ሌላ ድረ-ገጽ በተጠቃሚው ስም እንዳይልክ JSON ብቻ እንቀበላለን
   if (req.method !== 'POST' || !/^application\/json/.test(req.headers['content-type'] || '')) {
@@ -75,6 +102,8 @@ async function auth(req, res, route) {
       const { rows } = await pool.query(
         'INSERT INTO users (name, email, password_hash) VALUES ($1, $2, $3) RETURNING id', [name, email, hash]);
       await startSession(res, rows[0].id);
+      sendLink(rows[0].id, email, 'verify_email', 'verify', 1440, 'Confirm your email',
+        'Open this link to confirm your email (valid 24 hours):').catch((e) => console.error(e.message));
     } catch (err) {
       if (err.code === '23505') return json(res, 409, { error: 'That email is already registered.' });
       throw err;
@@ -107,6 +136,37 @@ async function auth(req, res, route) {
     return json(res, 200, { user: { name: u.name, email: u.email } });
   }
 
+  if (route === '/forgot') {
+    if (!mailReady()) return json(res, 503, { error: 'Email is not configured.' });
+    const { rows } = await pool.query(
+      `SELECT u.id, (SELECT count(*) FROM auth_tokens t WHERE t.user_id = u.id AND t.purpose = 'password_reset'
+         AND t.created_at > now() - interval '1 hour')::int AS recent
+       FROM users u WHERE u.email = $1 AND u.status = 'active' AND u.deleted_at IS NULL`, [email]);
+    if (rows[0] && rows[0].recent < 3) {
+      await sendLink(rows[0].id, email, 'password_reset', 'reset', 60, 'Reset your password',
+        'Open this link to choose a new password (valid 1 hour). If you did not ask for this, ignore this email.');
+    }
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/reset') {
+    if (password.length < 8 || password.length > 128) return json(res, 400, { error: 'Password must be 8-128 characters.' });
+    const userId = await useToken(body.token, 'password_reset');
+    if (!userId) return json(res, 400, { error: 'This link is invalid or has expired.' });
+    const salt = crypto.randomBytes(16);
+    const hash = 'scrypt$' + salt.toString('hex') + '$' + (await scrypt(password, salt, 64)).toString('hex');
+    await pool.query('UPDATE users SET password_hash = $1, failed_login_count = 0, locked_until = NULL WHERE id = $2', [hash, userId]);
+    await pool.query('UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [userId]);
+    return json(res, 200, { ok: true });
+  }
+
+  if (route === '/verify') {
+    const userId = await useToken(body.token, 'verify_email');
+    if (!userId) return json(res, 400, { error: 'This link is invalid or has expired.' });
+    await pool.query('UPDATE users SET email_verified_at = now() WHERE id = $1', [userId]);
+    return json(res, 200, { message: 'Email verified. You can sign in now.' });
+  }
+
   if (route === '/logout') {
     const token = getToken(req);
     if (token) await pool.query('UPDATE sessions SET revoked_at = now() WHERE token_hash = $1', [sha256(token)]);
@@ -125,7 +185,8 @@ const GATE = `
 <script>
 (function () {
   var link = document.getElementById('auth-menu-link');
-  if (link) link.click();
+  var box = document.getElementById('auth-modal');
+  if (link && box && box.classList.contains('hidden')) link.click();
   var timer = setInterval(function () {
     if (link && link.textContent.indexOf('Account:') === 0) {
       document.getElementById('gate-css').remove();
