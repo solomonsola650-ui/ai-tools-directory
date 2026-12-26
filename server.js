@@ -338,6 +338,72 @@ async function admin(req, res, route) {
   send(res, 404, 'text/plain', 'Not found');
 }
 
+// ===== ደረጃ 7: AI ውይይቶችን ማስቀመጥ (እያንዳንዱ ተጠቃሚ የራሱን ብቻ ያያል) =====
+const MODES = ['chat', 'text', 'writing', 'coding', 'summarize', 'translate', 'document', 'assistants', 'image'];
+
+async function conversations(req, res, route) {
+  const userId = await currentUserId(req);
+  if (!userId) return json(res, 401, { error: 'Please sign in first.' });
+  const id = (route.match(/^\/(\d{1,15})$/) || [])[1];
+  if (route && !id) return json(res, 404, { error: 'Conversation not found.' });
+
+  if (req.method === 'GET' && !id) {
+    const { rows } = await pool.query(
+      'SELECT id, title, mode, updated_at FROM conversations WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 100', [userId]);
+    return json(res, 200, { items: rows.map((r) => ({ ...r, updated_at: r.updated_at.toLocaleString('en-US', { timeZone: 'Africa/Addis_Ababa' }) })) });
+  }
+  if (req.method === 'GET') {
+    const c = (await pool.query(
+      `SELECT c.id, c.mode, t.public_id FROM conversations c LEFT JOIN tools t ON t.id = c.tool_id
+       WHERE c.id = $1 AND c.user_id = $2`, [id, userId])).rows[0];
+    if (!c) return json(res, 404, { error: 'Conversation not found.' });
+    const m = await pool.query('SELECT role, content, display FROM conversation_messages WHERE conversation_id = $1 ORDER BY position', [id]);
+    return json(res, 200, { id: c.id, mode: c.mode, toolId: c.public_id || '',
+      messages: m.rows.map((r) => ({ role: r.role, content: r.content, display: r.display || undefined })) });
+  }
+  if (req.method === 'DELETE' && id) {
+    await pool.query('DELETE FROM conversations WHERE id = $1 AND user_id = $2', [id, userId]);
+    return json(res, 200, {});
+  }
+  if (!((req.method === 'POST' && !id) || (req.method === 'PUT' && id)) ||
+      !/^application\/json/.test(req.headers['content-type'] || '')) {
+    return json(res, 400, { error: 'Bad request' });
+  }
+
+  const body = await readBody(req, 3000000);
+  const title = String(body.title || '').trim().slice(0, 100) || 'New chat';
+  const mode = MODES.includes(body.mode) ? body.mode : 'chat';
+  const messages = (Array.isArray(body.messages) ? body.messages : []).slice(-100)
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'));
+  if (!messages.length) return json(res, 400, { error: 'Nothing to save.' });
+
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const tool = (await db.query('SELECT id FROM tools WHERE public_id = $1 LIMIT 1', [String(body.toolId || '')])).rows[0];
+    const saved = id
+      ? await db.query('UPDATE conversations SET title=$1, mode=$2, tool_id=$3, updated_at=now() WHERE id=$4 AND user_id=$5 RETURNING id',
+        [title, mode, tool ? tool.id : null, id, userId])
+      : await db.query('INSERT INTO conversations (title, mode, tool_id, user_id) VALUES ($1,$2,$3,$4) RETURNING id',
+        [title, mode, tool ? tool.id : null, userId]);
+    if (!saved.rows[0]) { await db.query('ROLLBACK'); return json(res, 404, { error: 'Conversation not found.' }); }
+    const cid = saved.rows[0].id;
+    await db.query('DELETE FROM conversation_messages WHERE conversation_id = $1', [cid]);
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      await db.query('INSERT INTO conversation_messages (conversation_id, position, role, content, display) VALUES ($1,$2,$3,$4,$5)',
+        [cid, i, m.role, String(m.content || '').slice(0, 20000), String(m.display || '').slice(0, 2000) || null]);
+    }
+    await db.query('COMMIT');
+    return json(res, id ? 200 : 201, { id: cid });
+  } catch (err) {
+    await db.query('ROLLBACK');
+    throw err;
+  } finally {
+    db.release();
+  }
+}
+
 http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
   try {
@@ -362,6 +428,7 @@ http.createServer(async (req, res) => {
       const { rows } = await pool.query('SELECT title, content FROM site_pages WHERE page_key = $1', [pageKey[1]]);
       return rows[0] ? json(res, 200, rows[0]) : send(res, 404, 'text/plain', 'Not found');
     }
+    if (url === '/api/conversations' || url.startsWith('/api/conversations/')) return await conversations(req, res, url.slice(18));
     if (url.startsWith('/api/admin/')) return await admin(req, res, url.slice(10));
     if (url.startsWith('/api/auth/')) return await auth(req, res, url.slice(9));
     if (req.method === 'GET' && url === '/api/health') {
