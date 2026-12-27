@@ -73,14 +73,68 @@ async function useToken(token, purpose) {
   return rows[0] ? rows[0].user_id : null;
 }
 
+// ===== ደረጃ 9: Google login =====
+const googleReady = () => !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+const redirect = (res, to) => { res.writeHead(302, { Location: to }); res.end(); };
+
+async function google(req, res, route) {
+  if (!googleReady()) return redirect(res, '/');
+  const clientId = process.env.GOOGLE_CLIENT_ID.trim();
+  const redirectUri = SITE_URL + '/api/auth/google/callback';
+  if (route === '/google') {
+    const state = crypto.randomBytes(16).toString('hex');
+    res.setHeader('Set-Cookie', `gstate=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`);
+    return redirect(res, 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+      client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'openid email profile', state, prompt: 'select_account' }));
+  }
+  const q = new URL(req.url, SITE_URL).searchParams;
+  const saved = ((req.headers.cookie || '').match(/(?:^|;\s*)gstate=([a-f0-9]{32})/) || [])[1];
+  if (!q.get('code') || !saved || q.get('state') !== saved) return redirect(res, '/');
+  const reply = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    body: new URLSearchParams({ code: q.get('code'), client_id: clientId, client_secret: process.env.GOOGLE_CLIENT_SECRET.trim(),
+      redirect_uri: redirectUri, grant_type: 'authorization_code' })
+  });
+  const data = await reply.json();
+  if (!data.id_token) { console.error('Google error', reply.status, data.error); return redirect(res, '/'); }
+  // ቶከኑ በቀጥታ ከGoogle በHTTPS ስለመጣ ይዘቱን እናነባለን
+  const p = JSON.parse(Buffer.from(data.id_token.split('.')[1], 'base64url').toString('utf8'));
+  if (p.aud !== clientId || !p.email || p.email_verified !== true || p.exp * 1000 < Date.now()) return redirect(res, '/');
+
+  let user = (await pool.query(
+    `SELECT u.id, u.status, u.deleted_at FROM oauth_accounts o JOIN users u ON u.id = o.user_id
+     WHERE o.provider = 'google' AND o.provider_user_id = $1`, [p.sub])).rows[0];
+  if (!user) {
+    user = (await pool.query('SELECT id, status, deleted_at, email_verified_at FROM users WHERE email = $1', [p.email])).rows[0];
+    if (user && !user.email_verified_at) {
+      // ያልተረጋገጠ አካውንት: ሌላ ሰው አስቀድሞ ከፍቶት ሊሆን ስለሚችል የቆየው የይለፍ ቃልና session ይሰረዛል
+      await pool.query('UPDATE users SET password_hash = NULL, email_verified_at = now() WHERE id = $1', [user.id]);
+      await pool.query('UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL', [user.id]);
+    }
+    if (!user) {
+      let name = String(p.name || p.email.split('@')[0]).trim().slice(0, 60);
+      if (name.length < 2) name = 'User';
+      user = (await pool.query(
+        'INSERT INTO users (name, email, email_verified_at) VALUES ($1, $2, now()) RETURNING id, status', [name, p.email.toLowerCase()])).rows[0];
+    }
+    await pool.query(
+      "INSERT INTO oauth_accounts (user_id, provider, provider_user_id, provider_email) VALUES ($1, 'google', $2, $3) ON CONFLICT DO NOTHING",
+      [user.id, p.sub, p.email]);
+  }
+  if (user.status !== 'active' || user.deleted_at) return redirect(res, '/');
+  await startSession(res, user.id);
+  return redirect(res, '/');
+}
+
 async function auth(req, res, route) {
+  if (req.method === 'GET' && (route === '/google' || route === '/google/callback')) return google(req, res, route);
   if (req.method === 'GET' && route === '/me') {
     const token = getToken(req);
     const { rows } = token ? await pool.query(
       `SELECT u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
          AND u.status = 'active' AND u.deleted_at IS NULL`, [sha256(token)]) : { rows: [] };
-    return json(res, 200, { user: rows[0] || null, google: false, email: mailReady() });
+    return json(res, 200, { user: rows[0] || null, google: googleReady(), email: mailReady() });
   }
   // ሌላ ድረ-ገጽ በተጠቃሚው ስም እንዳይልክ JSON ብቻ እንቀበላለን
   if (req.method !== 'POST' || !/^application\/json/.test(req.headers['content-type'] || '')) {
